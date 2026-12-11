@@ -4,7 +4,6 @@
 //! 本地 127.0.0.1 随机端口，带随机令牌，窗口关闭后自动退出。
 #![windows_subsystem = "windows"]
 
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -405,7 +404,12 @@ fn main() {
         }
     });
 
-    open_window(&url);
+    // 测试用：设置 MDVIEW_NO_BROWSER 时不打开浏览器，只把地址输出到标准输出
+    if std::env::var_os("MDVIEW_NO_BROWSER").is_some() {
+        println!("{url}");
+    } else {
+        open_window(&url);
+    }
 
     for req in server.incoming_requests() {
         let app = Arc::clone(&app);
