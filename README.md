@@ -6,18 +6,22 @@
 - 用 Chrome（或 Edge）的应用窗口显示，支持表格、代码块、任务列表、本地图片、中文文件名
 - 关闭窗口后后台程序自动退出
 
-## 编译
+## 编译与安装（推荐）
 
-```bash
-cargo build --release
-# 生成 target/release/mdview.exe
+```powershell
+powershell -ExecutionPolicy Bypass -File release.ps1
 ```
 
-## 安装
+一步完成：编译 → 把 `app/mdview.ico` 嵌入 exe → 复制到 `%LOCALAPPDATA%\Programs\mdview\` → 注册打开方式和 .md 文件图标 → 刷新资源管理器。
+运行前要先关闭所有 MD 预览器窗口（否则 exe 被占用无法覆盖）。
 
-1. 把 `mdview.exe` 放到固定位置（注册时会记下它的路径）
-2. 双击 `install.bat`（或运行 `mdview.exe --install`），注册打开方式，仅当前用户
-3. 右键任意 `.md` → 打开方式 → 选择其他应用 → 选“MD 预览器” → 点“始终”
+首次使用还需手动设为默认应用：右键任意 `.md` → 打开方式 → 选择其他应用 → 选“MD 预览器” → 点“始终”。
+
+只编译：`cargo build --release`（生成的 exe 没有图标）。也可用 `install.bat`（`mdview.exe --install`）只注册打开方式。
+
+## 图标
+
+`python tools/make_icon.py` 重新生成 `app/mdview.ico`（需要 Pillow），同时输出预览图 `app/mdview-preview.png`。
 
 卸载：双击 `uninstall.bat`（或 `mdview.exe --uninstall`）。
 

@@ -322,6 +322,10 @@ fn install() -> std::io::Result<String> {
         .0
         .set_value("FriendlyAppName", &"MD 预览器")?;
     hkcu.create_subkey(format!(r"{base}\shell\open\command"))?.0.set_value("", &cmd)?;
+    // 文件图标用 exe 内嵌的第一个图标（由 release.ps1 写入）
+    hkcu.create_subkey(format!(r"{base}\DefaultIcon"))?
+        .0
+        .set_value("", &format!("{},0", exe.display()))?;
     for ext in EXTS {
         let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\{ext}\OpenWithProgids"))?;
         k.set_raw_value(PROGID, &RegValue { vtype: RegType::REG_NONE, bytes: vec![] })?;
