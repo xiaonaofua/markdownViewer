@@ -1,0 +1,414 @@
+//! MD 预览器：双击 .md 文件，用 Chrome/Edge 应用窗口显示预览，可切换编辑并保存。
+//!
+//! 用法：mdview.exe <文件.md> | --install | --uninstall
+//! 本地 127.0.0.1 随机端口，带随机令牌，窗口关闭后自动退出。
+#![windows_subsystem = "windows"]
+
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+/// Chrome 后台页面的定时器最慢 1 分钟一次
+const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+/// 关闭页面后等待（刷新页面时会马上再 ping）
+const BYE_GRACE: Duration = Duration::from_secs(4);
+
+const PROGID: &str = "MdViewer.md";
+const EXTS: [&str; 2] = [".md", ".markdown"];
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// 界面文件直接编进 exe
+const VIEWER_HTML: &[u8] = include_bytes!("../app/viewer.html");
+const MARKED_JS: &[u8] = include_bytes!("../app/marked.min.js");
+const GITHUB_CSS: &[u8] = include_bytes!("../app/github-markdown-light.css");
+
+struct App {
+    md_path: PathBuf,
+    root_dir: PathBuf,
+    token: String,
+    state: Mutex<Alive>,
+}
+
+struct Alive {
+    last_ping: Instant,
+    bye_at: Option<Instant>,
+}
+
+// ---------- 文件读写 ----------
+
+fn mtime(path: &Path) -> f64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn read_file(path: &Path) -> std::io::Result<(String, f64)> {
+    let raw = std::fs::read(path)?;
+    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    Ok((String::from_utf8_lossy(raw).into_owned(), mtime(path)))
+}
+
+/// 保留原文件的换行风格；先写临时文件再替换，避免写一半
+fn write_file(path: &Path, text: &str) -> std::io::Result<f64> {
+    let crlf = std::fs::read(path)
+        .map(|b| b.windows(2).any(|w| w == b"\r\n"))
+        .unwrap_or(false);
+    let mut text = text.replace("\r\n", "\n");
+    if crlf {
+        text = text.replace('\n', "\r\n");
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".mdview-tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(mtime(path))
+}
+
+// ---------- 小工具 ----------
+
+fn new_token() -> String {
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf).expect("无法获取随机数");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 固定时间比较，避免按时间差猜令牌
+fn token_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]); // 与 Python 的 unquote 一致：路径里的 + 不当作空格
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> String {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| percent_decode(v))
+        .unwrap_or_default()
+}
+
+/// 去掉 canonicalize 产生的 `\\?\` 前缀，便于显示和比较
+fn plain(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+fn mime_of(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "text/xml; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------- HTTP ----------
+
+fn respond(req: Request, code: u16, body: Vec<u8>, ctype: &str) {
+    let resp = Response::from_data(body)
+        .with_status_code(code)
+        .with_header(Header::from_bytes("Content-Type", ctype).unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let _ = req.respond(resp);
+}
+
+fn respond_json(req: Request, code: u16, v: Value) {
+    respond(req, code, v.to_string().into_bytes(), "application/json; charset=utf-8");
+}
+
+fn not_found(req: Request) {
+    respond(req, 404, b"not found".to_vec(), "text/plain");
+}
+
+fn handle(app: &App, mut req: Request) {
+    let url = req.url().to_string();
+    let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let path = percent_decode(raw_path);
+    let token_ok = token_eq(&query_param(query, "t"), &app.token);
+
+    if *req.method() == Method::Post {
+        if !token_ok {
+            return respond_json(req, 403, json!({"error": "forbidden"}));
+        }
+        let mut body = Vec::new();
+        if let Err(e) = req.as_reader().read_to_end(&mut body) {
+            return respond_json(req, 400, json!({"error": e.to_string()}));
+        }
+        return match raw_path {
+            "/_api/save" => {
+                let text = String::from_utf8_lossy(&body);
+                match write_file(&app.md_path, &text) {
+                    Ok(m) => respond_json(req, 200, json!({"ok": true, "mtime": m})),
+                    Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
+                }
+            }
+            "/_api/bye" => {
+                app.state.lock().unwrap().bye_at = Some(Instant::now());
+                respond_json(req, 200, json!({"ok": true}))
+            }
+            _ => respond_json(req, 404, json!({"error": "not found"})),
+        };
+    }
+
+    match path.as_str() {
+        "/" => return respond(req, 200, VIEWER_HTML.to_vec(), "text/html; charset=utf-8"),
+        "/_api/file" => {
+            if !token_ok {
+                return respond_json(req, 403, json!({"error": "forbidden"}));
+            }
+            return match read_file(&app.md_path) {
+                Ok((text, m)) => respond_json(
+                    req,
+                    200,
+                    json!({
+                        "name": app.md_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+                        "path": app.md_path.to_string_lossy(),
+                        "text": text,
+                        "mtime": m,
+                    }),
+                ),
+                Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
+            };
+        }
+        "/_api/ping" => {
+            if !token_ok {
+                return respond_json(req, 403, json!({"error": "forbidden"}));
+            }
+            {
+                let mut s = app.state.lock().unwrap();
+                s.last_ping = Instant::now();
+                s.bye_at = None;
+            }
+            return respond_json(req, 200, json!({"mtime": mtime(&app.md_path)}));
+        }
+        _ => {}
+    }
+
+    if let Some(name) = path.strip_prefix("/_app/") {
+        let name = name.rsplit('/').next().unwrap_or("");
+        return match name {
+            "viewer.html" => respond(req, 200, VIEWER_HTML.to_vec(), "text/html; charset=utf-8"),
+            "marked.min.js" => respond(req, 200, MARKED_JS.to_vec(), "text/javascript; charset=utf-8"),
+            "github-markdown-light.css" => respond(req, 200, GITHUB_CSS.to_vec(), "text/css; charset=utf-8"),
+            _ => not_found(req),
+        };
+    }
+
+    // 其它路径：md 所在文件夹里的文件（图片等），不允许跳出该文件夹
+    let rel = path.trim_start_matches('/');
+    if let Ok(full) = app.root_dir.join(rel).canonicalize() {
+        let full = plain(full);
+        if full.starts_with(&app.root_dir) && full.is_file() {
+            return match std::fs::read(&full) {
+                Ok(data) => respond(req, 200, data, mime_of(&full)),
+                Err(_) => not_found(req),
+            };
+        }
+    }
+    not_found(req)
+}
+
+// ---------- 浏览器 ----------
+
+fn find_browser() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var(k).ok().map(PathBuf::from);
+    let candidates = [
+        env("ProgramFiles").map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+        env("ProgramFiles(x86)").map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+        env("LocalAppData").map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+        env("ProgramFiles(x86)").map(|p| p.join(r"Microsoft\Edge\Application\msedge.exe")),
+        env("ProgramFiles").map(|p| p.join(r"Microsoft\Edge\Application\msedge.exe")),
+    ];
+    if let Some(p) = candidates.into_iter().flatten().find(|p| p.is_file()) {
+        return Some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|d| [d.join("chrome.exe"), d.join("msedge.exe")])
+        .find(|p| p.is_file())
+}
+
+fn open_window(url: &str) {
+    if let Some(browser) = find_browser() {
+        let _ = Command::new(browser)
+            .arg(format!("--app={url}"))
+            .arg("--window-size=1000,900")
+            .spawn();
+    } else {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+// ---------- 注册 / 卸载 ----------
+
+fn message_box(text: &str, error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (t, c) = (w(text), w("MD 预览器"));
+    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | icon) };
+}
+
+/// 注册为 .md / .markdown 的可选打开方式（仅当前用户）
+fn install() -> std::io::Result<String> {
+    use winreg::enums::{RegType, HKEY_CURRENT_USER};
+    use winreg::{RegKey, RegValue};
+    let exe = plain(std::env::current_exe()?.canonicalize()?);
+    let cmd = format!("\"{}\" \"%1\"", exe.display());
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let base = format!(r"Software\Classes\{PROGID}");
+    hkcu.create_subkey(&base)?.0.set_value("", &"Markdown 文档")?;
+    hkcu.create_subkey(format!(r"{base}\shell\open"))?
+        .0
+        .set_value("FriendlyAppName", &"MD 预览器")?;
+    hkcu.create_subkey(format!(r"{base}\shell\open\command"))?.0.set_value("", &cmd)?;
+    for ext in EXTS {
+        let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\{ext}\OpenWithProgids"))?;
+        k.set_raw_value(PROGID, &RegValue { vtype: RegType::REG_NONE, bytes: vec![] })?;
+    }
+    Ok(format!(
+        "已注册：{cmd}\n\n最后一步（Windows 不允许程序直接改默认应用）：\n  \
+         1. 右键任意 .md 文件，点“打开方式”，再点“选择其他应用”\n  \
+         2. 选“MD 预览器”，点“始终”"
+    ))
+}
+
+fn uninstall() -> String {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PROGID}"));
+    for ext in EXTS {
+        if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\{ext}\OpenWithProgids"), KEY_SET_VALUE) {
+            let _ = k.delete_value(PROGID);
+        }
+    }
+    "已移除“MD 预览器”的注册。".to_string()
+}
+
+// ---------- 入口 ----------
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--install") => {
+            match install() {
+                Ok(msg) => message_box(&msg, false),
+                Err(e) => message_box(&format!("注册失败：{e}"), true),
+            }
+            return;
+        }
+        Some("--uninstall") => {
+            message_box(&uninstall(), false);
+            return;
+        }
+        None => {
+            message_box("用法：mdview.exe <文件.md>\n注册打开方式：mdview.exe --install", false);
+            std::process::exit(1);
+        }
+        Some(_) => {}
+    }
+
+    let arg = PathBuf::from(&args[1]);
+    let md_path = arg
+        .canonicalize()
+        .map(plain)
+        .unwrap_or_else(|_| std::path::absolute(&arg).unwrap_or(arg));
+    let root_dir = md_path.parent().map(Path::to_path_buf).unwrap_or_default();
+
+    let server = match Server::http("127.0.0.1:0") {
+        Ok(s) => s,
+        Err(e) => {
+            message_box(&format!("无法启动本地服务：{e}"), true);
+            std::process::exit(1);
+        }
+    };
+    let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
+
+    let app = Arc::new(App {
+        md_path,
+        root_dir,
+        token: new_token(),
+        state: Mutex::new(Alive { last_ping: Instant::now(), bye_at: None }),
+    });
+    let url = format!("http://127.0.0.1:{port}/?t={}", app.token);
+
+    // 看门狗：页面关闭或长时间没有心跳就退出
+    let wd = Arc::clone(&app);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let s = wd.state.lock().unwrap();
+        let bye = s.bye_at.is_some_and(|t| t.elapsed() > BYE_GRACE);
+        if bye || s.last_ping.elapsed() > IDLE_TIMEOUT {
+            std::process::exit(0);
+        }
+    });
+
+    open_window(&url);
+
+    for req in server.incoming_requests() {
+        let app = Arc::clone(&app);
+        std::thread::spawn(move || handle(&app, req));
+    }
+}

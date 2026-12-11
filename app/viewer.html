@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light">
+<title>MD 预览</title>
+<link rel="stylesheet" href="/_app/github-markdown-light.css">
+<script src="/_app/marked.min.js"></script>
+<style>
+  :root { --paper: #f8f6f1; --bar: #efece5; --border: #e0dacd; --fg: #3a3a3a; --muted: #75716a;
+    --accent: #5b7fa6; --code: #efebe3; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--paper); color: var(--fg);
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 6px 14px;
+    background: var(--bar); border-bottom: 1px solid var(--border); font-size: 13px; }
+  #name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #status { color: var(--muted); }
+  button { font: inherit; padding: 3px 14px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--paper); color: var(--fg); cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  #scroll { flex: 1; overflow: auto; overflow-anchor: none; }
+
+  /* 预览：柔和亮色 */
+  .markdown-body { max-width: 900px; margin: 0 auto; padding: 32px 40px 80px;
+    background: transparent; color: var(--fg); font-size: 15px; line-height: 1.75;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+  .markdown-body a { color: #3f6e9e; }
+  .markdown-body h1, .markdown-body h2 { border-bottom-color: var(--border); }
+  .markdown-body pre, .markdown-body code { background: var(--code); }
+  .markdown-body pre code { background: transparent; }
+  .markdown-body blockquote { color: var(--muted); border-left-color: #d6cfbf; }
+  .markdown-body table th, .markdown-body table td { border-color: #ddd6c8; }
+  .markdown-body table tr { background: transparent; border-top-color: #ddd6c8; }
+  .markdown-body table tr:nth-child(2n) { background: #f2efe8; }
+  .markdown-body hr { background: var(--border); }
+
+  /* 编辑：与预览同一位置、同样宽度 */
+  #editor { display: none; width: 100%; max-width: 900px; margin: 0 auto; padding: 32px 40px 80px;
+    border: 0; outline: none; resize: none; overflow: hidden; background: transparent; color: var(--fg);
+    font: 15px/1.75 Consolas, "Microsoft YaHei UI", monospace; tab-size: 4;
+    white-space: pre-wrap; overflow-wrap: break-word; caret-color: var(--accent); }
+  body.editing #editor { display: block; }
+  body.editing #view { display: none; }
+  #mirror { position: absolute; top: 0; left: -99999px; visibility: hidden; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="name">加载中…</span>
+  <span id="status"></span>
+  <button id="btnEdit" title="Ctrl+E，或在预览中双击">编辑</button>
+  <button id="btnSave" title="Ctrl+S" style="display:none">保存</button>
+</div>
+<div id="scroll">
+  <article id="view" class="markdown-body"></article>
+  <textarea id="editor" spellcheck="false"></textarea>
+</div>
+<div id="mirror"></div>
+<script>
+const T = new URLSearchParams(location.search).get("t");
+const $ = id => document.getElementById(id);
+const editor = $("editor"), view = $("view"), scroller = $("scroll"), statusEl = $("status");
+let saved = "", mtime = 0, dirty = false;
+
+marked.setOptions({ gfm: true, breaks: false });
+
+// 按顶层块渲染，每块记下它在原文中的起始行，用来在预览和编辑之间对位
+function render() {
+  const tokens = marked.lexer(editor.value);
+  let line = 0, html = "";
+  for (const tk of tokens) {
+    if (tk.type !== "space" && tk.type !== "def") {
+      const part = Object.assign([tk], { links: tokens.links });
+      html += `<div class="blk" data-line="${line}">${marked.parser(part)}</div>`;
+    }
+    line += (tk.raw.match(/\n/g) || []).length;
+  }
+  view.innerHTML = html;
+  view.querySelectorAll("a[href]").forEach(a => {
+    if (/^https?:/i.test(a.getAttribute("href"))) a.target = "_blank";
+  });
+}
+
+// 元素在滚动区域内容中的 y 坐标
+const contentY = el => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+
+// 第 line 行（从 0 开始）的开头在文本中的位置
+function lineStart(text, line) {
+  let pos = 0;
+  for (let i = 0; i < line; i++) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) return text.length;
+    pos = nl + 1;
+  }
+  return pos;
+}
+
+// 用隐藏的镜像 div 量出文本框里某个字符位置的 y 坐标
+function caretY(pos) {
+  const m = $("mirror"), cs = getComputedStyle(editor);
+  for (const p of ["width", "padding", "font", "lineHeight", "letterSpacing", "tabSize", "whiteSpace", "overflowWrap", "boxSizing"])
+    m.style[p] = cs[p];
+  m.textContent = editor.value.slice(0, pos);
+  const mark = document.createElement("span");
+  mark.textContent = "\u200b";
+  m.appendChild(mark);
+  return mark.offsetTop;
+}
+
+// 文本框高度随内容增长，由外层统一滚动（先记住滚动位置，避免高度临时变小时跳到顶部）
+function fitEditor() {
+  const top = scroller.scrollTop;
+  editor.style.height = "auto";
+  editor.style.height = editor.scrollHeight + "px";
+  scroller.scrollTop = top;
+}
+
+function setMode(editing) {
+  document.body.classList.toggle("editing", editing);
+  $("btnEdit").textContent = editing ? "预览" : "编辑";
+  $("btnSave").style.display = editing ? "" : "none";
+}
+
+// 预览 → 编辑：光标放在 blk 开头，并让它停在屏幕上原来的高度
+function enterEdit(blk) {
+  const blocks = [...view.querySelectorAll(".blk")];
+  blk = blk || blocks.find(b => contentY(b) + b.offsetHeight > scroller.scrollTop + 4) || blocks[0];
+  const screenY = blk ? Math.max(8, contentY(blk) - scroller.scrollTop) : 0;  // 块顶被遮住时让光标露出来
+  const pos = blk ? lineStart(editor.value, +blk.dataset.line) : 0;
+  setMode(true);
+  fitEditor();
+  editor.setSelectionRange(pos, pos);
+  editor.focus({ preventScroll: true });
+  scroller.scrollTop = contentY(editor) + caretY(pos) - screenY;
+}
+
+// 编辑 → 预览：光标所在的块停在屏幕上原来的高度
+function leaveEdit() {
+  const pos = editor.selectionStart;
+  const screenY = contentY(editor) + caretY(pos) - scroller.scrollTop;
+  const line = (editor.value.slice(0, pos).match(/\n/g) || []).length;
+  render();
+  setMode(false);
+  const blk = [...view.querySelectorAll(".blk")].filter(b => +b.dataset.line <= line).pop();
+  scroller.scrollTop = blk ? contentY(blk) - screenY : 0;
+}
+
+const toggleEdit = () => document.body.classList.contains("editing") ? leaveEdit() : enterEdit();
+
+function setDirty(d) {
+  dirty = d;
+  statusEl.textContent = d ? "● 未保存" : "";
+  document.title = (d ? "● " : "") + $("name").textContent + " - MD 预览";
+}
+
+async function load() {
+  const j = await (await fetch("/_api/file?t=" + T)).json();
+  $("name").textContent = j.name;
+  $("name").title = j.path;
+  editor.value = saved = j.text.replace(/\r\n/g, "\n");
+  mtime = j.mtime;
+  render();
+  if (document.body.classList.contains("editing")) fitEditor();
+  setDirty(false);
+}
+
+async function save() {
+  const j = await (await fetch("/_api/save?t=" + T, { method: "POST", body: editor.value })).json();
+  if (j.ok) { saved = editor.value; mtime = j.mtime; setDirty(false); statusEl.textContent = "已保存"; }
+  else alert("保存失败：" + j.error);
+}
+
+editor.addEventListener("input", () => { fitEditor(); setDirty(editor.value !== saved); });
+editor.addEventListener("keydown", e => {
+  if (e.key === "Tab") { e.preventDefault(); document.execCommand("insertText", false, "    "); }
+});
+view.addEventListener("dblclick", e => {
+  const blk = e.target.closest(".blk");
+  if (blk) { getSelection().removeAllRanges(); enterEdit(blk); }
+});
+window.addEventListener("resize", () => { if (document.body.classList.contains("editing")) fitEditor(); });
+$("btnEdit").onclick = toggleEdit;
+$("btnSave").onclick = save;
+document.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
+  if (e.ctrlKey && e.key.toLowerCase() === "e") { e.preventDefault(); toggleEdit(); }
+});
+
+// 心跳：让后台程序知道窗口还开着；顺便检查文件是否被外部修改
+setInterval(async () => {
+  try {
+    const j = await (await fetch("/_api/ping?t=" + T)).json();
+    if (j.mtime && j.mtime !== mtime) {
+      if (!dirty) await load();
+      else statusEl.textContent = "● 未保存（文件已被其它程序修改）";
+    }
+  } catch (_) {}
+}, 2000);
+
+window.addEventListener("beforeunload", e => {
+  if (dirty) { e.preventDefault(); e.returnValue = ""; }
+});
+window.addEventListener("pagehide", () => navigator.sendBeacon("/_api/bye?t=" + T, ""));
+
+load();
+</script>
+</body>
+</html>
