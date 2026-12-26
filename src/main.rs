@@ -21,11 +21,14 @@ const BYE_GRACE: Duration = Duration::from_secs(4);
 const PROGID: &str = "MdViewer.md";
 const EXTS: [&str; 2] = [".md", ".markdown"];
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "MdViewerWarm";
 
 // 界面文件直接编进 exe
 const VIEWER_HTML: &[u8] = include_bytes!("../app/viewer.html");
 const MARKED_JS: &[u8] = include_bytes!("../app/marked.min.js");
 const GITHUB_CSS: &[u8] = include_bytes!("../app/github-markdown-light.css");
+const ICON: &[u8] = include_bytes!("../app/mdview.ico");
 
 struct App {
     md_path: PathBuf,
@@ -161,11 +164,20 @@ fn mime_of(path: &Path) -> &'static str {
 
 // ---------- HTTP ----------
 
+/// 除首页外一律禁止执行脚本（例如 md 所在文件夹里的 html、svg）
 fn respond(req: Request, code: u16, body: Vec<u8>, ctype: &str) {
+    respond_csp(req, code, body, ctype, "script-src 'none'");
+}
+
+fn respond_csp(req: Request, code: u16, body: Vec<u8>, ctype: &str, csp: &str) {
     let resp = Response::from_data(body)
         .with_status_code(code)
         .with_header(Header::from_bytes("Content-Type", ctype).unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("Content-Security-Policy", csp).unwrap())
+        .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
+        // 地址里带令牌，不能通过 Referer 泄露
+        .with_header(Header::from_bytes("Referrer-Policy", "no-referrer").unwrap());
     let _ = req.respond(resp);
 }
 
@@ -175,6 +187,40 @@ fn respond_json(req: Request, code: u16, v: Value) {
 
 fn not_found(req: Request) {
     respond(req, 404, b"not found".to_vec(), "text/plain");
+}
+
+/// 首页：把 CSS、marked.js 和文件内容直接塞进 HTML，一次请求就能渲染（省掉 3 次往返）
+/// 只有带 nonce 的脚本能执行，md 里夹带的脚本和 onerror 等事件会被浏览器拦下
+fn index_html(app: &App, nonce: &str) -> Vec<u8> {
+    let html = String::from_utf8_lossy(VIEWER_HTML).replacen("__NONCE__", nonce, 1);
+    let css = String::from_utf8_lossy(GITHUB_CSS);
+    let js = String::from_utf8_lossy(MARKED_JS);
+    let init = match read_file(&app.md_path) {
+        Ok((text, m)) => file_json(app, text, m).to_string(),
+        Err(_) => "null".to_string(),
+    };
+    // 防止内容里的 "</script>"、"<!--" 等影响脚本标签的解析
+    let init = init.replace('<', "\\u003c");
+    html.replacen(
+        r#"<link rel="stylesheet" href="/_app/github-markdown-light.css">"#,
+        &format!("<style>{css}</style>"),
+        1,
+    )
+    .replacen(
+        r#"<script src="/_app/marked.min.js"></script>"#,
+        &format!("<script nonce=\"{nonce}\">{js}</script>\n<script nonce=\"{nonce}\">window.__INIT__ = {init};</script>"),
+        1,
+    )
+    .into_bytes()
+}
+
+fn file_json(app: &App, text: String, m: f64) -> Value {
+    json!({
+        "name": app.md_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+        "path": app.md_path.to_string_lossy(),
+        "text": text,
+        "mtime": m,
+    })
 }
 
 fn handle(app: &App, mut req: Request) {
@@ -208,22 +254,23 @@ fn handle(app: &App, mut req: Request) {
     }
 
     match path.as_str() {
-        "/" => return respond(req, 200, VIEWER_HTML.to_vec(), "text/html; charset=utf-8"),
+        "/" => {
+            if !token_ok {
+                return respond(req, 403, b"forbidden".to_vec(), "text/plain");
+            }
+            let nonce = new_token();
+            let body = index_html(app, &nonce);
+            let csp = format!("script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'");
+            return respond_csp(req, 200, body, "text/html; charset=utf-8", &csp);
+        }
+        // 窗口和任务栏图标
+        "/favicon.ico" => return respond(req, 200, ICON.to_vec(), "image/x-icon"),
         "/_api/file" => {
             if !token_ok {
                 return respond_json(req, 403, json!({"error": "forbidden"}));
             }
             return match read_file(&app.md_path) {
-                Ok((text, m)) => respond_json(
-                    req,
-                    200,
-                    json!({
-                        "name": app.md_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
-                        "path": app.md_path.to_string_lossy(),
-                        "text": text,
-                        "mtime": m,
-                    }),
-                ),
+                Ok((text, m)) => respond_json(req, 200, file_json(app, text, m)),
                 Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
             };
         }
@@ -285,12 +332,40 @@ fn find_browser() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// 用独立的精简配置启动浏览器：不加载主配置的扩展、同步、后台服务，冷启动明显更快
+/// 精简配置的浏览器命令（不含要打开的地址）。
+/// --keep-alive-for-test：关掉最后一个窗口后浏览器进程不退出，下次打开只需新开窗口（约快一倍）
+fn browser_command() -> Option<Command> {
+    let browser = find_browser()?;
+    let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"mdview\chrome-profile");
+    let mut cmd = Command::new(browser);
+    cmd.arg(format!("--user-data-dir={}", profile.display())).args([
+        "--keep-alive-for-test",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-features=Translate,OptimizationHints,MediaRouter",
+        "--no-pings",
+    ]);
+    // 浏览器会常驻，不能继承调用方的输出管道，否则调用方会一直等
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Some(cmd)
+}
+
+/// 预热：后台启动一个没有窗口的浏览器进程（开机自启调用 mdview.exe --warm）
+fn warm() {
+    if let Some(mut cmd) = browser_command() {
+        let _ = cmd.arg("--no-startup-window").spawn();
+    }
+}
+
 fn open_window(url: &str) {
-    if let Some(browser) = find_browser() {
-        let _ = Command::new(browser)
-            .arg(format!("--app={url}"))
-            .arg("--window-size=1000,900")
-            .spawn();
+    if let Some(mut cmd) = browser_command() {
+        let _ = cmd.arg(format!("--app={url}")).arg("--window-size=1000,900").spawn();
     } else {
         let _ = Command::new("cmd")
             .args(["/C", "start", "", url])
@@ -330,6 +405,9 @@ fn install() -> std::io::Result<String> {
         let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\{ext}\OpenWithProgids"))?;
         k.set_raw_value(PROGID, &RegValue { vtype: RegType::REG_NONE, bytes: vec![] })?;
     }
+    // 开机预热浏览器，双击 .md 时窗口更快出现
+    hkcu.create_subkey(RUN_KEY)?.0.set_value(RUN_NAME, &format!("\"{}\" --warm", exe.display()))?;
+    warm();
     Ok(format!(
         "已注册：{cmd}\n\n最后一步（Windows 不允许程序直接改默认应用）：\n  \
          1. 右键任意 .md 文件，点“打开方式”，再点“选择其他应用”\n  \
@@ -347,6 +425,9 @@ fn uninstall() -> String {
             let _ = k.delete_value(PROGID);
         }
     }
+    if let Ok(k) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+        let _ = k.delete_value(RUN_NAME);
+    }
     "已移除“MD 预览器”的注册。".to_string()
 }
 
@@ -360,6 +441,10 @@ fn main() {
                 Ok(msg) => message_box(&msg, false),
                 Err(e) => message_box(&format!("注册失败：{e}"), true),
             }
+            return;
+        }
+        Some("--warm") => {
+            warm();
             return;
         }
         Some("--uninstall") => {

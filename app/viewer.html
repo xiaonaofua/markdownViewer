@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light">
+<meta name="google" content="notranslate">
+<link rel="icon" href="/favicon.ico">
 <title>MD 预览</title>
 <link rel="stylesheet" href="/_app/github-markdown-light.css">
 <script src="/_app/marked.min.js"></script>
@@ -11,7 +13,7 @@
     --accent: #5b7fa6; --code: #efebe3; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--paper); color: var(--fg);
-    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+    font-family: "Sarasa Mono SC", "Meiryo UI", "Microsoft YaHei UI", monospace; }
   body { display: flex; flex-direction: column; }
   #bar { display: flex; align-items: center; gap: 8px; padding: 6px 14px;
     background: var(--bar); border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -24,8 +26,17 @@
 
   /* 预览：柔和亮色 */
   .markdown-body { max-width: 900px; margin: 0 auto; padding: 32px 40px 80px;
-    background: transparent; color: var(--fg); font-size: 15px; line-height: 1.75;
-    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+    background: transparent; color: var(--fg); font-size: 13px; line-height: 1.6;
+    font-family: "Sarasa Mono SC", "Meiryo UI", "Microsoft YaHei UI", monospace; }
+  .markdown-body code, .markdown-body pre, .markdown-body kbd, .markdown-body samp {
+    font-family: "Sarasa Mono SC", Consolas, monospace; }
+  .markdown-body h1 { font-size: 1.6em; }
+  .markdown-body h2 { font-size: 1.35em; }
+  .markdown-body h3 { font-size: 1.15em; }
+  .markdown-body h4 { font-size: 1em; }
+  .markdown-body h1, .markdown-body h2, .markdown-body h3 { margin-top: 20px; margin-bottom: 12px; }
+  .markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body table,
+  .markdown-body pre, .markdown-body blockquote { margin-bottom: 12px; }
   .markdown-body a { color: #3f6e9e; }
   .markdown-body h1, .markdown-body h2 { border-bottom-color: var(--border); }
   .markdown-body pre, .markdown-body code { background: var(--code); }
@@ -37,11 +48,22 @@
   .markdown-body hr { background: var(--border); }
 
   /* 编辑：与预览同一位置、同样宽度 */
-  #editor { display: none; width: 100%; max-width: 900px; margin: 0 auto; padding: 32px 40px 80px;
+  #editWrap { display: none; position: relative; max-width: 900px; margin: 0 auto; }
+  #editor, #gutter { width: 100%; padding: 32px 40px 80px; tab-size: 4;
+    font: 13px/1.6 "Sarasa Mono SC", Consolas, "Meiryo UI", monospace;
+    white-space: pre-wrap; overflow-wrap: break-word; }
+  #editor { display: block; position: relative; z-index: 1;
     border: 0; outline: none; resize: none; overflow: hidden; background: transparent; color: var(--fg);
-    font: 15px/1.75 Consolas, "Microsoft YaHei UI", monospace; tab-size: 4;
-    white-space: pre-wrap; overflow-wrap: break-word; caret-color: var(--accent); }
-  body.editing #editor { display: block; }
+    caret-color: var(--accent); }
+  body.editing #editWrap { display: block; }
+
+  /* 行号：文本框后面放一层排版完全相同的透明文字，自动得到每行（含折行）的高度，
+     行号画在左侧内边距里 */
+  #gutter { position: absolute; top: 0; left: 0; color: transparent; pointer-events: none; user-select: none; }
+  #gutter > div { position: relative; counter-increment: ln; }
+  #gutter > div::before { content: counter(ln); position: absolute; right: calc(100% + 8px); top: 0;
+    min-width: 32px; text-align: right; color: #b5ae9f; font-size: 11px; line-height: calc(13px * 1.6); }
+  #gutter > div.cur::before { color: var(--accent); }
   body.editing #view { display: none; }
   #mirror { position: absolute; top: 0; left: -99999px; visibility: hidden; }
 </style>
@@ -55,10 +77,10 @@
 </div>
 <div id="scroll">
   <article id="view" class="markdown-body"></article>
-  <textarea id="editor" spellcheck="false"></textarea>
+  <div id="editWrap"><div id="gutter"></div><textarea id="editor" spellcheck="false"></textarea></div>
 </div>
 <div id="mirror"></div>
-<script>
+<script nonce="__NONCE__">
 const T = new URLSearchParams(location.search).get("t");
 const $ = id => document.getElementById(id);
 const editor = $("editor"), view = $("view"), scroller = $("scroll"), statusEl = $("status");
@@ -110,7 +132,29 @@ function caretY(pos) {
 }
 
 // 文本框高度随内容增长，由外层统一滚动（先记住滚动位置，避免高度临时变小时跳到顶部）
+// 行号层：只更新变化的行，大文件打字也不卡
+const gutter = $("gutter");
+let gutterLines = [], curLine = -1;
+function updateGutter() {
+  const lines = editor.value.split("\n"), rows = gutter.children;
+  while (rows.length < lines.length) gutter.appendChild(document.createElement("div"));
+  while (rows.length > lines.length) gutter.lastChild.remove();
+  for (let i = 0; i < lines.length; i++)
+    if (gutterLines[i] !== lines[i]) rows[i].textContent = lines[i] || "\u200b";
+  gutterLines = lines;
+  curLine = -1;
+  markCurLine();
+}
+function markCurLine() {
+  const n = (editor.value.slice(0, editor.selectionStart).match(/\n/g) || []).length;
+  if (n === curLine) return;
+  gutter.children[curLine]?.classList.remove("cur");
+  gutter.children[n]?.classList.add("cur");
+  curLine = n;
+}
+
 function fitEditor() {
+  updateGutter();
   const top = scroller.scrollTop;
   editor.style.height = "auto";
   editor.style.height = editor.scrollHeight + "px";
@@ -155,8 +199,8 @@ function setDirty(d) {
   document.title = (d ? "● " : "") + $("name").textContent + " - MD 预览";
 }
 
-async function load() {
-  const j = await (await fetch("/_api/file?t=" + T)).json();
+async function load(init) {
+  const j = init || await (await fetch("/_api/file?t=" + T)).json();
   $("name").textContent = j.name;
   $("name").title = j.path;
   editor.value = saved = j.text.replace(/\r\n/g, "\n");
@@ -173,6 +217,9 @@ async function save() {
 }
 
 editor.addEventListener("input", () => { fitEditor(); setDirty(editor.value !== saved); });
+document.addEventListener("selectionchange", () => {
+  if (document.activeElement === editor) markCurLine();
+});
 editor.addEventListener("keydown", e => {
   if (e.key === "Tab") { e.preventDefault(); document.execCommand("insertText", false, "    "); }
 });
@@ -204,7 +251,8 @@ window.addEventListener("beforeunload", e => {
 });
 window.addEventListener("pagehide", () => navigator.sendBeacon("/_api/bye?t=" + T, ""));
 
-load();
+// 首次加载直接用嵌入页面的内容，不再多发一次请求
+load(window.__INIT__);
 </script>
 </body>
 </html>

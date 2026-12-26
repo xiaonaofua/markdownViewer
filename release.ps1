@@ -1,5 +1,7 @@
 ﻿# 一键发布：编译 → 嵌入图标 → 复制到安装目录 → 注册打开方式和文件图标 → 刷新资源管理器
-# 用法：powershell -ExecutionPolicy Bypass -File release.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File release.ps1 [-BuildOnly]
+#   -BuildOnly：只编译并嵌入图标（输出 target\release\mdview.exe），不安装、不改注册表
+param([switch]$BuildOnly)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -61,6 +63,7 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 
 Write-Host "2/5 嵌入图标 ..."
 [MdIcon]::Embed($built, $ico)
+if ($BuildOnly) { Write-Host "完成：$built"; exit 0 }
 
 Write-Host "3/5 复制到 $dir ..."
 New-Item -ItemType Directory -Force $dir | Out-Null
@@ -81,6 +84,10 @@ foreach ($ext in ".md", ".markdown") {
     if (-not (Test-Path $k)) { New-Item -Force $k | Out-Null }
     New-ItemProperty $k "MdViewer.md" -PropertyType None -Value ([byte[]]@()) -Force | Out-Null
 }
+
+# 开机预热浏览器（后台无窗口），并立刻预热一次
+Set-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" "MdViewerWarm" ("`"$exe`" --warm")
+Start-Process $exe -ArgumentList "--warm"
 
 Write-Host "5/5 刷新资源管理器图标 ..."
 [MdIcon]::Refresh()

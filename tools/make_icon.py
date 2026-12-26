@@ -1,4 +1,4 @@
-"""生成 MD 预览器图标：白色折角文档 + 蓝色“MD”标签，配色与预览界面一致。
+"""生成 MD 预览器图标：Markdown 官方标志（M↓，dcurtis/markdown-mark，CC0）。
 
 用法：python tools/make_icon.py
 输出：app/mdview.ico（16~256 多尺寸）、app/mdview-preview.png（预览用）
@@ -6,51 +6,36 @@
 """
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 SS = 4  # 超采样倍数
 
-PAPER = (248, 246, 241, 255)
-EDGE = (150, 142, 128, 255)
-FOLD = (224, 218, 205, 255)
-ACCENT = (91, 127, 166, 255)
-LINE = (200, 193, 180, 255)
-FONT = "C:/Windows/Fonts/segoeuib.ttf"
+# 官方标志的坐标（viewBox 208×128，来自 markdown-mark.svg）
+MARK_W, MARK_H, RADIUS = 208, 128, 15
+M_SHAPE = [(30, 98), (30, 30), (50, 30), (70, 55), (90, 30), (110, 30), (110, 98),
+           (90, 98), (90, 59), (70, 84), (50, 59), (50, 98)]
+ARROW = [(155, 98), (125, 65), (145, 65), (145, 30), (165, 30), (165, 65), (185, 65)]
+
+BODY = (0, 0, 0, 255)           # 官方黑色
+GLYPH = (255, 255, 255, 255)
+OUTLINE = (255, 255, 255, 90)   # 深色背景上也能看出外形
 
 
 def draw(size: int) -> Image.Image:
     s = size * SS
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    u = s / 32  # 以 32 格为单位设计
+    margin = 0 if size <= 24 else s * 0.03   # 小尺寸占满宽度，字形更清楚
+    k = (s - 2 * margin) / MARK_W
+    ox, oy = margin, (s - MARK_H * k) / 2
+    pt = lambda x, y: (ox + x * k, oy + y * k)
 
-    left, right, top, bottom = 5 * u, 27 * u, 1.5 * u, 30.5 * u
-    fold = 7 * u
-    stroke = max(SS, round(1.0 * u))
-
-    # 文档外形（右上角折角）
-    body = [(left, top), (right - fold, top), (right, top + fold), (right, bottom), (left, bottom)]
-    d.polygon(body, fill=PAPER, outline=EDGE, width=stroke)
-    d.polygon([(right - fold, top), (right - fold, top + fold), (right, top + fold)],
-              fill=FOLD, outline=EDGE, width=stroke)
-
-    # 正文横线（太小的尺寸省略）
-    if size >= 32:
-        lw = max(SS, round(1.2 * u))
-        for y in (8.5, 11.5):
-            d.line([(left + 3 * u, y * u), (right - fold - 1 * u, y * u)], fill=LINE, width=lw)
-        d.line([(left + 3 * u, 14.5 * u), (right - 3 * u, 14.5 * u)], fill=LINE, width=lw)
-
-    # 蓝色标签 + “MD”
-    band_top, band_bottom = (16.5 if size >= 32 else 13) * u, (27.5 if size >= 32 else 29) * u
-    band_left, band_right = 2.5 * u, 29.5 * u
-    d.rounded_rectangle([band_left, band_top, band_right, band_bottom], radius=2 * u, fill=ACCENT)
-    font = ImageFont.truetype(FONT, int((band_bottom - band_top) * 0.82))
-    cx, cy = (band_left + band_right) / 2, (band_top + band_bottom) / 2
-    d.text((cx, cy), "MD", font=font, fill=(255, 255, 255, 255), anchor="mm")
-
+    d.rounded_rectangle([pt(0, 0), pt(MARK_W, MARK_H)], radius=RADIUS * k, fill=BODY,
+                        outline=OUTLINE, width=max(1, round(s / 128)))
+    d.polygon([pt(*p) for p in M_SHAPE], fill=GLYPH)
+    d.polygon([pt(*p) for p in ARROW], fill=GLYPH)
     return img.resize((size, size), Image.LANCZOS)
 
 
