@@ -1,5 +1,6 @@
 //! MD 预览器：双击 .md 文件，用 Chrome/Edge 应用窗口显示预览，可切换编辑并保存。
 //!
+//! 直接双击 exe（不带参数）：询问后安装，已安装时询问是否卸载。
 //! 用法：mdview.exe <文件.md> | --install [--quiet] | --uninstall
 //! 本地 127.0.0.1 随机端口，带随机令牌，窗口关闭后自动退出。
 #![windows_subsystem = "windows"]
@@ -12,6 +13,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
+};
+use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_SET_VALUE};
+use winreg::{RegKey, RegValue};
 
 /// Chrome 后台页面的定时器最慢 1 分钟一次
 const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
@@ -396,6 +402,9 @@ fn browser_command() -> Option<Command> {
 
 /// 预热：后台启动一个没有窗口的浏览器进程（开机自启调用 mdview.exe --warm）
 fn warm() {
+    if std::env::var_os("MDVIEW_NO_BROWSER").is_some() {
+        return;
+    }
     if let Some(mut cmd) = browser_command() {
         let _ = cmd.arg("--no-startup-window").spawn();
     }
@@ -418,27 +427,38 @@ fn app_name() -> &'static str {
     tr("MD ビューア", "MD Viewer", "MD 预览器")
 }
 
-fn message_box(text: &str, error: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+fn dialog(text: &str, style: u32) -> i32 {
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let (t, c) = (w(text), w(app_name()));
-    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
-    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | icon) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), style) }
+}
+
+fn message_box(text: &str, error: bool) {
+    dialog(text, MB_OK | if error { MB_ICONERROR } else { MB_ICONINFORMATION });
+}
+
+/// 注册表根。测试时用 MDVIEW_TEST_REG 指到 HKCU 下的临时子键，不碰真正的文件关联
+fn reg_root() -> std::io::Result<RegKey> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    match std::env::var("MDVIEW_TEST_REG") {
+        Ok(sub) => Ok(hkcu.create_subkey(sub)?.0),
+        Err(_) => Ok(hkcu),
+    }
+}
+
+fn open_command(exe: &Path) -> String {
+    format!("\"{}\" \"%1\"", exe.display())
 }
 
 /// 注册为 .md / .markdown 的可选打开方式（仅当前用户）
-fn install() -> std::io::Result<String> {
-    use winreg::enums::{RegType, HKEY_CURRENT_USER};
-    use winreg::{RegKey, RegValue};
-    let exe = plain(std::env::current_exe()?.canonicalize()?);
-    let cmd = format!("\"{}\" \"%1\"", exe.display());
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+fn register(exe: &Path) -> std::io::Result<()> {
+    let hkcu = reg_root()?;
     let base = format!(r"Software\Classes\{PROGID}");
     hkcu.create_subkey(&base)?.0.set_value("", &tr("Markdown ドキュメント", "Markdown Document", "Markdown 文档"))?;
     hkcu.create_subkey(format!(r"{base}\shell\open"))?
         .0
         .set_value("FriendlyAppName", &app_name())?;
-    hkcu.create_subkey(format!(r"{base}\shell\open\command"))?.0.set_value("", &cmd)?;
+    hkcu.create_subkey(format!(r"{base}\shell\open\command"))?.0.set_value("", &open_command(exe))?;
     // 文件图标用 exe 内嵌的第一个图标（由 release.ps1 写入）
     hkcu.create_subkey(format!(r"{base}\DefaultIcon"))?
         .0
@@ -450,6 +470,14 @@ fn install() -> std::io::Result<String> {
     // 开机预热浏览器，双击 .md 时窗口更快出现
     hkcu.create_subkey(RUN_KEY)?.0.set_value(RUN_NAME, &format!("\"{}\" --warm", exe.display()))?;
     warm();
+    Ok(())
+}
+
+/// 命令行 --install：就地注册，不复制 exe
+fn install() -> std::io::Result<String> {
+    let exe = plain(std::env::current_exe()?.canonicalize()?);
+    register(&exe)?;
+    let cmd = open_command(&exe);
     Ok(match lang() {
         "en" => format!(
             "Registered: {cmd}\n\nOne last step (Windows does not let apps set themselves as the default):\n  \
@@ -470,17 +498,17 @@ fn install() -> std::io::Result<String> {
 }
 
 fn uninstall() -> &'static str {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-    use winreg::RegKey;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PROGID}"));
-    for ext in EXTS {
-        if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\{ext}\OpenWithProgids"), KEY_SET_VALUE) {
-            let _ = k.delete_value(PROGID);
+    if let Ok(hkcu) = reg_root() {
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PROGID}"));
+        for ext in EXTS {
+            if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\{ext}\OpenWithProgids"), KEY_SET_VALUE)
+            {
+                let _ = k.delete_value(PROGID);
+            }
         }
-    }
-    if let Ok(k) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
-        let _ = k.delete_value(RUN_NAME);
+        if let Ok(k) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+            let _ = k.delete_value(RUN_NAME);
+        }
     }
     let msg = tr(
         "「MD ビューア」の登録を解除しました。",
@@ -491,6 +519,106 @@ fn uninstall() -> &'static str {
         let _ = std::fs::remove_file(f);
     }
     msg
+}
+
+// ---------- 双击 exe：安装 / 卸载 ----------
+
+/// 还没选过语言时，同时显示日文和英文
+fn tr_setup(ja: &'static str, en: &'static str, zh: &'static str) -> String {
+    if lang_file().is_some_and(|f| f.is_file()) {
+        tr(ja, en, zh).to_owned()
+    } else {
+        format!("{ja}\n\n――――――――――\n\n{en}")
+    }
+}
+
+/// 双击安装时 exe 的固定位置（与 release.ps1 相同）
+fn target_exe() -> std::io::Result<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?;
+    Ok(PathBuf::from(local).join(r"Programs\mdview\mdview.exe"))
+}
+
+fn is_registered(exe: &Path) -> bool {
+    reg_root()
+        .and_then(|r| r.open_subkey(format!(r"Software\Classes\{PROGID}\shell\open\command")))
+        .and_then(|k| k.get_value::<String, _>(""))
+        .is_ok_and(|v| v == open_command(exe))
+}
+
+/// 先写临时文件再替换，避免写一半；旧版窗口还开着时会失败
+fn place_exe(data: &[u8], target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target.parent().unwrap_or(target))?;
+    let tmp = target.with_extension("new");
+    let r = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, target));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// 不带参数启动（双击 exe）
+fn setup() -> std::io::Result<()> {
+    let target = target_exe()?;
+    let me = std::env::current_exe()?;
+    let data = std::fs::read(&me)?;
+    let same = std::fs::read(&target).is_ok_and(|d| d == data);
+
+    if same && is_registered(&target) {
+        let q = tr_setup(
+            "MD ビューアはインストール済みです。\n\nアンインストールしますか？",
+            "MD Viewer is already installed.\n\nDo you want to uninstall it?",
+            "MD 预览器已经安装。\n\n要卸载吗？",
+        );
+        if dialog(&q, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+            let done = tr_setup(
+                "アンインストールしました。",
+                "MD Viewer has been uninstalled.",
+                "已卸载。",
+            );
+            let left = tr_setup(
+                "登録を解除しました。最後に、次のファイルを手動で削除してください：",
+                "Unregistered. Please delete this file yourself to finish:",
+                "已取消注册。最后请手动删除这个文件：",
+            );
+            uninstall();
+            // 正在运行的 exe 删不掉自己，窗口还开着时也删不掉
+            if std::fs::remove_file(&target).is_ok() {
+                let _ = std::fs::remove_dir(target.parent().unwrap_or(&target)); // 只删空文件夹
+                message_box(&done, false);
+            } else {
+                message_box(&format!("{left}\n\n{}", target.display()), false);
+            }
+        }
+        return Ok(());
+    }
+
+    let q = tr_setup(
+        "MD ビューア @V@ をインストールしますか？（以前のバージョンがある場合は更新します）\n\n「はい」をクリックすると、次の設定を行います。管理者権限は不要です。\n・ユーザー用のプログラムフォルダーに exe をコピー\n・.md / .markdown を開くプログラムの候補に登録\n・Windows へのサインイン時に、ブラウザーをバックグラウンドで起動（表示を速くするため）\n\nアンインストールするときは、この exe をもう一度ダブルクリックしてください。",
+        "Install MD Viewer @V@? (An older version will be updated.)\n\nClick Yes to do the following. Administrator rights are not required.\n- Copy the exe to your user programs folder\n- Add it to the \"Open with\" choices for .md / .markdown\n- Start a browser in the background when you sign in to Windows (for faster opening)\n\nTo uninstall, double-click this exe again.",
+        "要安装MD 预览器 @V@ 吗？（已有旧版本时会更新）\n\n点“是”后会进行以下设置，不需要管理员权限：\n・把 exe 复制到当前用户的程序文件夹\n・登记为 .md / .markdown 的可选打开方式\n・登录 Windows 时在后台启动浏览器（让窗口更快出现）\n\n要卸载时，再次双击这个 exe 即可。",
+    )
+    .replace("@V@", concat!("v", env!("CARGO_PKG_VERSION")));
+    if dialog(&q, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return Ok(());
+    }
+    if !same {
+        place_exe(&data, &target).map_err(|e| {
+            let hint = tr_setup(
+                "開いているMD ビューアのウィンドウをすべて閉じ、数秒待ってからもう一度お試しください。",
+                "Close all MD Viewer windows, wait a few seconds, and try again.",
+                "请关闭所有MD 预览器窗口，等几秒后再试。",
+            );
+            std::io::Error::new(e.kind(), format!("{e}\n\n{hint}"))
+        })?;
+    }
+    register(&target)?;
+    let done = tr_setup(
+        "インストールしました。\n\n最後に、.md ファイルをダブルクリックで開けるようにします：\n  1. 任意の .md ファイルを右クリックし、「プログラムから開く」→「別のプログラムを選択」をクリック\n  2. 「MD ビューア」を選び、「常に使う」をクリック\n\nダウンロードした exe は削除してかまいません。",
+        "Installed.\n\nOne last step, so that double-clicking opens .md files:\n  1. Right-click any .md file, then choose \"Open with\" > \"Choose another app\"\n  2. Select \"@N@\" and click \"Always\"\n\nYou can delete the downloaded exe.",
+        "安装完成。\n\n最后一步，让双击就能打开 .md 文件：\n  1. 右键任意 .md 文件，点“打开方式”，再点“选择其他应用”\n  2. 选“MD 预览器”，点“始终”\n\n下载的 exe 可以删除。",
+    );
+    message_box(&done.replace("@N@", app_name()), false);
+    Ok(())
 }
 
 // ---------- 入口 ----------
@@ -517,15 +645,12 @@ fn main() {
             return;
         }
         None => {
-            message_box(
-                tr(
-                    "使い方：mdview.exe <ファイル.md>\n関連付けの登録：mdview.exe --install",
-                    "Usage: mdview.exe <file.md>\nRegister file types: mdview.exe --install",
-                    "用法：mdview.exe <文件.md>\n注册打开方式：mdview.exe --install",
-                ),
-                false,
-            );
-            std::process::exit(1);
+            if let Err(e) = setup() {
+                let head = tr("インストールに失敗しました：", "Installation failed: ", "安装失败：");
+                message_box(&format!("{head}{e}"), true);
+                std::process::exit(1);
+            }
+            return;
         }
         Some(_) => {}
     }
