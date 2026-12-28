@@ -49,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 - `src/main.rs` — 本地服务（127.0.0.1 随机端口 + 随机令牌，只能读取 md 所在文件夹内的文件）
 - `app/viewer.html` — 预览/编辑画面
 - `app/marked.min.js`（MIT）、`app/github-markdown-light.css`（MIT，仅亮色）
-- `test/测试.md` — 测试用文档
+- `test/サンプル.md` — 测试用文档
 
 ## 安全
 
@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 设置环境变量 `MDVIEW_NO_BROWSER=1` 运行时不会打开浏览器，只把带令牌的地址输出到标准输出，可以用 curl 测试接口：
 
 ```bash
-MDVIEW_NO_BROWSER=1 ./target/release/mdview.exe test/测试.md
+MDVIEW_NO_BROWSER=1 ./target/release/mdview.exe test/サンプル.md
 ```
 
 ## 许可证

@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 - `src/main.rs` — ローカルサーバー（127.0.0.1 のランダムなポートとランダムなトークンを使用。読み取れるのは md ファイルのあるフォルダー内のファイルのみ）
 - `app/viewer.html` — プレビュー / 編集画面
 - `app/marked.min.js`（MIT）、`app/github-markdown-light.css`（MIT、ライトテーマのみ）
-- `test/测试.md` — テスト用の文書
+- `test/サンプル.md` — テスト用の文書
 
 ## アイコン
 
@@ -73,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 環境変数 `MDVIEW_NO_BROWSER=1` を設定すると、ブラウザーを開かずに、トークン付きの URL だけを標準出力に表示します。curl などで API をテストできます。
 
 ```bash
-MDVIEW_NO_BROWSER=1 ./target/release/mdview.exe test/测试.md
+MDVIEW_NO_BROWSER=1 ./target/release/mdview.exe test/サンプル.md
 ```
 
 ## ライセンス
