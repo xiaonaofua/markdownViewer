@@ -1,6 +1,6 @@
 //! MD 预览器：双击 .md 文件，用 Chrome/Edge 应用窗口显示预览，可切换编辑并保存。
 //!
-//! 用法：mdview.exe <文件.md> | --install | --uninstall
+//! 用法：mdview.exe <文件.md> | --install [--quiet] | --uninstall
 //! 本地 127.0.0.1 随机端口，带随机令牌，窗口关闭后自动退出。
 #![windows_subsystem = "windows"]
 
@@ -74,6 +74,39 @@ fn write_file(path: &Path, text: &str) -> std::io::Result<f64> {
     std::fs::write(&tmp, text.as_bytes())?;
     std::fs::rename(&tmp, path)?;
     Ok(mtime(path))
+}
+
+// ---------- 界面语言 ----------
+
+/// 每次启动端口都不同，浏览器的 localStorage 记不住，所以存成文件
+fn lang_file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"mdview\lang.txt"))
+}
+
+fn parse_lang(s: &str) -> Option<&'static str> {
+    ["ja", "en", "zh-CN"].into_iter().find(|l| *l == s.trim())
+}
+
+/// 用户选择的语言，默认日文
+fn lang() -> &'static str {
+    lang_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| parse_lang(&s))
+        .unwrap_or("ja")
+}
+
+fn save_lang(lang: &str) -> std::io::Result<()> {
+    let f = lang_file().ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
+    std::fs::write(f, lang)
+}
+
+fn tr(ja: &'static str, en: &'static str, zh: &'static str) -> &'static str {
+    match lang() {
+        "en" => en,
+        "zh-CN" => zh,
+        _ => ja,
+    }
 }
 
 // ---------- 小工具 ----------
@@ -192,7 +225,7 @@ fn not_found(req: Request) {
 /// 首页：把 CSS、marked.js 和文件内容直接塞进 HTML，一次请求就能渲染（省掉 3 次往返）
 /// 只有带 nonce 的脚本能执行，md 里夹带的脚本和 onerror 等事件会被浏览器拦下
 fn index_html(app: &App, nonce: &str) -> Vec<u8> {
-    let html = String::from_utf8_lossy(VIEWER_HTML).replacen("__NONCE__", nonce, 1);
+    let html = String::from_utf8_lossy(VIEWER_HTML).replacen("__NONCE__", nonce, 1).replacen("__LANG__", lang(), 1);
     let css = String::from_utf8_lossy(GITHUB_CSS);
     let js = String::from_utf8_lossy(MARKED_JS);
     let init = match read_file(&app.md_path) {
@@ -245,6 +278,11 @@ fn handle(app: &App, mut req: Request) {
                     Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
                 }
             }
+            "/_api/lang" => match parse_lang(&query_param(query, "v")).map(save_lang) {
+                Some(Ok(())) => respond_json(req, 200, json!({"ok": true})),
+                Some(Err(e)) => respond_json(req, 500, json!({"error": e.to_string()})),
+                None => respond_json(req, 400, json!({"error": "unknown language"})),
+            },
             "/_api/bye" => {
                 app.state.lock().unwrap().bye_at = Some(Instant::now());
                 respond_json(req, 200, json!({"ok": true}))
@@ -376,10 +414,14 @@ fn open_window(url: &str) {
 
 // ---------- 注册 / 卸载 ----------
 
+fn app_name() -> &'static str {
+    tr("MD ビューア", "MD Viewer", "MD 预览器")
+}
+
 fn message_box(text: &str, error: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (t, c) = (w(text), w("MD 预览器"));
+    let (t, c) = (w(text), w(app_name()));
     let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | icon) };
 }
@@ -392,10 +434,10 @@ fn install() -> std::io::Result<String> {
     let cmd = format!("\"{}\" \"%1\"", exe.display());
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let base = format!(r"Software\Classes\{PROGID}");
-    hkcu.create_subkey(&base)?.0.set_value("", &"Markdown 文档")?;
+    hkcu.create_subkey(&base)?.0.set_value("", &tr("Markdown ドキュメント", "Markdown Document", "Markdown 文档"))?;
     hkcu.create_subkey(format!(r"{base}\shell\open"))?
         .0
-        .set_value("FriendlyAppName", &"MD 预览器")?;
+        .set_value("FriendlyAppName", &app_name())?;
     hkcu.create_subkey(format!(r"{base}\shell\open\command"))?.0.set_value("", &cmd)?;
     // 文件图标用 exe 内嵌的第一个图标（由 release.ps1 写入）
     hkcu.create_subkey(format!(r"{base}\DefaultIcon"))?
@@ -408,14 +450,26 @@ fn install() -> std::io::Result<String> {
     // 开机预热浏览器，双击 .md 时窗口更快出现
     hkcu.create_subkey(RUN_KEY)?.0.set_value(RUN_NAME, &format!("\"{}\" --warm", exe.display()))?;
     warm();
-    Ok(format!(
-        "已注册：{cmd}\n\n最后一步（Windows 不允许程序直接改默认应用）：\n  \
-         1. 右键任意 .md 文件，点“打开方式”，再点“选择其他应用”\n  \
-         2. 选“MD 预览器”，点“始终”"
-    ))
+    Ok(match lang() {
+        "en" => format!(
+            "Registered: {cmd}\n\nOne last step (Windows does not let apps set themselves as the default):\n  \
+             1. Right-click any .md file, then choose \"Open with\" > \"Choose another app\"\n  \
+             2. Select \"MD Viewer\" and click \"Always\""
+        ),
+        "zh-CN" => format!(
+            "已注册：{cmd}\n\n最后一步（Windows 不允许程序直接改默认应用）：\n  \
+             1. 右键任意 .md 文件，点“打开方式”，再点“选择其他应用”\n  \
+             2. 选“MD 预览器”，点“始终”"
+        ),
+        _ => format!(
+            "登録しました：{cmd}\n\n最後の手順（Windows ではアプリが既定のアプリを直接変更できません）：\n  \
+             1. 任意の .md ファイルを右クリックし、「プログラムから開く」→「別のプログラムを選択」をクリック\n  \
+             2. 「MD ビューア」を選び、「常に使う」をクリック"
+        ),
+    })
 }
 
-fn uninstall() -> String {
+fn uninstall() -> &'static str {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -428,7 +482,15 @@ fn uninstall() -> String {
     if let Ok(k) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
         let _ = k.delete_value(RUN_NAME);
     }
-    "已移除“MD 预览器”的注册。".to_string()
+    let msg = tr(
+        "「MD ビューア」の登録を解除しました。",
+        "MD Viewer has been unregistered.",
+        "已移除“MD 预览器”的注册。",
+    );
+    if let Some(f) = lang_file() {
+        let _ = std::fs::remove_file(f);
+    }
+    msg
 }
 
 // ---------- 入口 ----------
@@ -437,9 +499,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--install") => {
+            let quiet = args.get(2).is_some_and(|a| a == "--quiet");
             match install() {
+                Ok(_) if quiet => {}
+                Err(_) if quiet => std::process::exit(1),
                 Ok(msg) => message_box(&msg, false),
-                Err(e) => message_box(&format!("注册失败：{e}"), true),
+                Err(e) => message_box(&format!("{}{e}", tr("登録に失敗しました：", "Registration failed: ", "注册失败：")), true),
             }
             return;
         }
@@ -448,11 +513,18 @@ fn main() {
             return;
         }
         Some("--uninstall") => {
-            message_box(&uninstall(), false);
+            message_box(uninstall(), false);
             return;
         }
         None => {
-            message_box("用法：mdview.exe <文件.md>\n注册打开方式：mdview.exe --install", false);
+            message_box(
+                tr(
+                    "使い方：mdview.exe <ファイル.md>\n関連付けの登録：mdview.exe --install",
+                    "Usage: mdview.exe <file.md>\nRegister file types: mdview.exe --install",
+                    "用法：mdview.exe <文件.md>\n注册打开方式：mdview.exe --install",
+                ),
+                false,
+            );
             std::process::exit(1);
         }
         Some(_) => {}
@@ -468,7 +540,10 @@ fn main() {
     let server = match Server::http("127.0.0.1:0") {
         Ok(s) => s,
         Err(e) => {
-            message_box(&format!("无法启动本地服务：{e}"), true);
+            message_box(
+                &format!("{}{e}", tr("ローカルサーバーを起動できません：", "Cannot start the local server: ", "无法启动本地服务：")),
+                true,
+            );
             std::process::exit(1);
         }
     };

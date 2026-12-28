@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN" translate="no">
+<html lang="__LANG__" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light">
 <meta name="google" content="notranslate">
 <link rel="icon" href="/favicon.ico">
-<title>MD 预览</title>
+<title>MD</title>
 <link rel="stylesheet" href="/_app/github-markdown-light.css">
 <script src="/_app/marked.min.js"></script>
 <style>
@@ -22,6 +22,11 @@
   button { font: inherit; padding: 3px 14px; border: 1px solid var(--border); border-radius: 6px;
     background: var(--paper); color: var(--fg); cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  select { font: inherit; padding: 3px 4px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--paper); color: var(--fg); cursor: pointer; }
+  /* 日文界面的按钮和提示用日文字形，文件内容的字体不变；
+     Consolas 要放在 Meiryo UI 前面，否则反斜杠会显示成 ¥ */
+  html:lang(ja) :is(#status, #bar button, #lang) { font-family: "Sarasa Mono J", Consolas, "Meiryo UI", monospace; }
   #scroll { flex: 1; overflow: auto; overflow-anchor: none; }
 
   /* 预览：柔和亮色 */
@@ -70,10 +75,15 @@
 </head>
 <body>
 <div id="bar">
-  <span id="name">加载中…</span>
+  <span id="name"></span>
   <span id="status"></span>
-  <button id="btnEdit" title="Ctrl+E，或在预览中双击">编辑</button>
-  <button id="btnSave" title="Ctrl+S" style="display:none">保存</button>
+  <button id="btnEdit"></button>
+  <button id="btnSave" title="Ctrl+S" style="display:none"></button>
+  <select id="lang" title="Language">
+    <option value="ja">日本語</option>
+    <option value="en">English</option>
+    <option value="zh-CN">中文</option>
+  </select>
 </div>
 <div id="scroll">
   <article id="view" class="markdown-body"></article>
@@ -81,10 +91,53 @@
 </div>
 <div id="mirror"></div>
 <script nonce="__NONCE__">
-const T = new URLSearchParams(location.search).get("t");
+const TOKEN = new URLSearchParams(location.search).get("t");
 const $ = id => document.getElementById(id);
 const editor = $("editor"), view = $("view"), scroller = $("scroll"), statusEl = $("status");
 let saved = "", mtime = 0, dirty = false;
+
+// ---------- 界面语言 ----------
+const I18N = {
+  ja: { app: "MD ビューア", loading: "読み込み中…", edit: "編集", preview: "プレビュー", editTip: "Ctrl+E、またはプレビューをダブルクリック",
+    save: "保存", dirty: "● 未保存", saved: "保存しました", conflict: "● 未保存（ほかのプログラムがファイルを変更しました）",
+    saveError: m => "保存できませんでした：" + m },
+  en: { app: "MD Viewer", loading: "Loading…", edit: "Edit", preview: "Preview", editTip: "Ctrl+E, or double-click the preview",
+    save: "Save", dirty: "● Unsaved", saved: "Saved", conflict: "● Unsaved (file was changed by another program)",
+    saveError: m => "Could not save: " + m },
+  "zh-CN": { app: "MD 预览", loading: "加载中…", edit: "编辑", preview: "预览", editTip: "Ctrl+E，或在预览中双击",
+    save: "保存", dirty: "● 未保存", saved: "已保存", conflict: "● 未保存（文件已被其它程序修改）",
+    saveError: m => "保存失败：" + m },
+};
+const LABELS = { btnSave: "save" };
+const TITLES = { btnEdit: "editTip" };
+const isEditing = () => document.body.classList.contains("editing");
+let statusKey = "";
+function setStatus(key) {
+  statusKey = key;
+  statusEl.textContent = key && T[key];
+}
+function showTitle() {
+  document.title = (dirty ? "● " : "") + $("name").textContent + " - " + T.app;
+}
+
+let T = I18N.ja;
+function applyLang(lang) {
+  T = I18N[lang] || I18N.ja;
+  document.documentElement.lang = $("lang").value = I18N[lang] ? lang : "ja";
+  for (const [id, key] of Object.entries(LABELS)) $(id).textContent = T[key];
+  for (const [id, key] of Object.entries(TITLES)) $(id).title = T[key];
+  $("btnEdit").textContent = isEditing() ? T.preview : T.edit;
+}
+applyLang(document.documentElement.lang);
+$("name").textContent = T.loading;
+$("lang").addEventListener("change", () => {
+  const lang = $("lang").value;
+  applyLang(lang);
+  fetch(`/_api/lang?t=${TOKEN}&v=${lang}`, { method: "POST" }).catch(() => {});
+  setStatus(statusKey);
+  showTitle();
+  if (isEditing()) editor.focus({ preventScroll: true });
+});
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -163,7 +216,7 @@ function fitEditor() {
 
 function setMode(editing) {
   document.body.classList.toggle("editing", editing);
-  $("btnEdit").textContent = editing ? "预览" : "编辑";
+  $("btnEdit").textContent = editing ? T.preview : T.edit;
   $("btnSave").style.display = editing ? "" : "none";
 }
 
@@ -195,12 +248,12 @@ const toggleEdit = () => document.body.classList.contains("editing") ? leaveEdit
 
 function setDirty(d) {
   dirty = d;
-  statusEl.textContent = d ? "● 未保存" : "";
-  document.title = (d ? "● " : "") + $("name").textContent + " - MD 预览";
+  setStatus(d ? "dirty" : "");
+  showTitle();
 }
 
 async function load(init) {
-  const j = init || await (await fetch("/_api/file?t=" + T)).json();
+  const j = init || await (await fetch("/_api/file?t=" + TOKEN)).json();
   $("name").textContent = j.name;
   $("name").title = j.path;
   editor.value = saved = j.text.replace(/\r\n/g, "\n");
@@ -211,9 +264,9 @@ async function load(init) {
 }
 
 async function save() {
-  const j = await (await fetch("/_api/save?t=" + T, { method: "POST", body: editor.value })).json();
-  if (j.ok) { saved = editor.value; mtime = j.mtime; setDirty(false); statusEl.textContent = "已保存"; }
-  else alert("保存失败：" + j.error);
+  const j = await (await fetch("/_api/save?t=" + TOKEN, { method: "POST", body: editor.value })).json();
+  if (j.ok) { saved = editor.value; mtime = j.mtime; setDirty(false); setStatus("saved"); }
+  else alert(T.saveError(j.error));
 }
 
 editor.addEventListener("input", () => { fitEditor(); setDirty(editor.value !== saved); });
@@ -238,10 +291,10 @@ document.addEventListener("keydown", e => {
 // 心跳：让后台程序知道窗口还开着；顺便检查文件是否被外部修改
 setInterval(async () => {
   try {
-    const j = await (await fetch("/_api/ping?t=" + T)).json();
+    const j = await (await fetch("/_api/ping?t=" + TOKEN)).json();
     if (j.mtime && j.mtime !== mtime) {
       if (!dirty) await load();
-      else statusEl.textContent = "● 未保存（文件已被其它程序修改）";
+      else setStatus("conflict");
     }
   } catch (_) {}
 }, 2000);
@@ -249,7 +302,7 @@ setInterval(async () => {
 window.addEventListener("beforeunload", e => {
   if (dirty) { e.preventDefault(); e.returnValue = ""; }
 });
-window.addEventListener("pagehide", () => navigator.sendBeacon("/_api/bye?t=" + T, ""));
+window.addEventListener("pagehide", () => navigator.sendBeacon("/_api/bye?t=" + TOKEN, ""));
 
 // 首次加载直接用嵌入页面的内容，不再多发一次请求
 load(window.__INIT__);

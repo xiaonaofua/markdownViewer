@@ -71,23 +71,12 @@ try { Copy-Item $built $exe -Force }
 catch { throw "复制失败：可能有 MD 预览器窗口还开着，请关闭后重试。`n$_" }
 
 Write-Host "4/5 注册打开方式和文件图标 ..."
-$base = "HKCU:\Software\Classes\MdViewer.md"
-New-Item -Force "$base\shell\open\command" | Out-Null
-New-Item -Force "$base\DefaultIcon" | Out-Null
-Set-ItemProperty $base "(default)" "Markdown 文档"
-Set-ItemProperty "$base\shell\open" "FriendlyAppName" "MD 预览器"
-Set-ItemProperty "$base\shell\open\command" "(default)" ("`"$exe`" `"%1`"")
-Set-ItemProperty "$base\DefaultIcon" "(default)" "$exe,0"
-foreach ($ext in ".md", ".markdown") {
-    $k = "HKCU:\Software\Classes\$ext\OpenWithProgids"
-    # 注意：对已存在的键用 New-Item -Force 会清空其中的值（例如其它编辑器的条目）
-    if (-not (Test-Path $k)) { New-Item -Force $k | Out-Null }
-    New-ItemProperty $k "MdViewer.md" -PropertyType None -Value ([byte[]]@()) -Force | Out-Null
-}
-
-# 开机预热浏览器（后台无窗口），并立刻预热一次
-Set-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" "MdViewerWarm" ("`"$exe`" --warm")
-Start-Process $exe -ArgumentList "--warm"
+# 由 exe 自己注册（名称跟随界面语言），同时设置开机预热
+# 不能用 -Wait：它会连同常驻的预热浏览器一起等，永远不结束
+$p = Start-Process $exe -ArgumentList "--install", "--quiet" -PassThru
+$null = $p.Handle   # 先取句柄，退出后才能读到 ExitCode
+$p.WaitForExit()
+if ($p.ExitCode -ne 0) { throw "注册失败" }
 
 Write-Host "5/5 刷新资源管理器图标 ..."
 [MdIcon]::Refresh()

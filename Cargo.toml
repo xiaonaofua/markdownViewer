@@ -1,6 +1,6 @@
 [package]
 name = "mdview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "MD 预览器：双击 .md 文件，用 Chrome/Edge 应用窗口预览，可切换编辑并保存"
 
