@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="__LANG__" translate="no">
+<html lang="__LANG__" data-wrap="__WRAP__" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light">
@@ -22,15 +22,16 @@
   button { font: inherit; padding: 3px 14px; border: 1px solid var(--border); border-radius: 6px;
     background: var(--paper); color: var(--fg); cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  button[aria-pressed="true"] { border-color: var(--accent); background: #dfe6ec; color: #3f6e9e; }
   select { font: inherit; padding: 3px 4px; border: 1px solid var(--border); border-radius: 6px;
     background: var(--paper); color: var(--fg); cursor: pointer; }
   /* 日文界面的按钮和提示用日文字形，文件内容的字体不变；
      Consolas 要放在 Meiryo UI 前面，否则反斜杠会显示成 ¥ */
   html:lang(ja) :is(#status, #bar button, #lang) { font-family: "Sarasa Mono J", Consolas, "Meiryo UI", monospace; }
-  #scroll { flex: 1; overflow: auto; overflow-anchor: none; }
+  #scroll { flex: 1; overflow: auto; overflow-anchor: none; scroll-padding-left: 48px; }
 
-  /* 预览：柔和亮色 */
-  .markdown-body { max-width: 900px; margin: 0 auto; padding: 32px 40px 80px;
+  /* 预览：柔和亮色。宽度跟随窗口 */
+  .markdown-body { padding: 32px 40px 80px;
     background: transparent; color: var(--fg); font-size: 13px; line-height: 1.6;
     font-family: "Sarasa Mono SC", "Meiryo UI", "Microsoft YaHei UI", monospace; }
   .markdown-body code, .markdown-body pre, .markdown-body kbd, .markdown-body samp {
@@ -52,22 +53,29 @@
   .markdown-body table tr:nth-child(2n) { background: #f2efe8; }
   .markdown-body hr { background: var(--border); }
 
+  /* 默认不换行：内容比窗口宽时，由外层横向滚动；图片仍缩小到窗口以内 */
+  body:not(.wrap) :is(#view, #editWrap) { width: max-content; min-width: 100%; }
+  body:not(.wrap) #view { white-space: nowrap; }
+  body:not(.wrap) #view img { max-width: calc(100vw - 100px); }
+
   /* 编辑：与预览同一位置、同样宽度 */
-  #editWrap { display: none; position: relative; max-width: 900px; margin: 0 auto; }
-  #editor, #gutter { width: 100%; padding: 32px 40px 80px; tab-size: 4;
+  #editWrap { display: none; position: relative; }
+  #editor, #gutter { padding: 32px 40px 80px; tab-size: 4;
     font: 13px/1.6 "Sarasa Mono SC", Consolas, "Meiryo UI", monospace;
-    white-space: pre-wrap; overflow-wrap: break-word; }
-  #editor { display: block; position: relative; z-index: 1;
+    white-space: pre; overflow-wrap: break-word; }
+  body.wrap :is(#editor, #gutter) { white-space: pre-wrap; }
+  #editor { display: block; position: absolute; inset: 0; width: 100%; height: 100%;
     border: 0; outline: none; resize: none; overflow: hidden; background: transparent; color: var(--fg);
     caret-color: var(--accent); }
   body.editing #editWrap { display: block; }
 
-  /* 行号：文本框后面放一层排版完全相同的透明文字，自动得到每行（含折行）的高度，
-     行号画在左侧内边距里 */
-  #gutter { position: absolute; top: 0; left: 0; color: transparent; pointer-events: none; user-select: none; }
-  #gutter > div { position: relative; counter-increment: ln; }
-  #gutter > div::before { content: counter(ln); position: absolute; right: calc(100% + 8px); top: 0;
-    min-width: 32px; text-align: right; color: #b5ae9f; font-size: 11px; line-height: calc(13px * 1.6); }
+  /* 行号：与文本框排版完全相同的一层透明文字，自动得到每行（含折行）的高度，
+     并撑开外框，文本框铺满外框即可。行号画在左侧内边距里，横向滚动时停在左边、盖住文字 */
+  #gutter { position: relative; z-index: 1; color: transparent; pointer-events: none; user-select: none; }
+  #gutter > div { counter-increment: ln; }
+  #gutter > div::before { content: counter(ln); float: left; position: sticky; left: 0;
+    box-sizing: border-box; width: 40px; margin-left: -40px; padding-right: 8px; background: var(--paper);
+    text-align: right; color: #b5ae9f; font-size: 11px; line-height: calc(13px * 1.6); }
   #gutter > div.cur::before { color: var(--accent); }
   body.editing #view { display: none; }
   #mirror { position: absolute; top: 0; left: -99999px; visibility: hidden; }
@@ -77,6 +85,7 @@
 <div id="bar">
   <span id="name"></span>
   <span id="status"></span>
+  <button id="btnWrap"></button>
   <button id="btnEdit"></button>
   <button id="btnSave" title="Ctrl+S" style="display:none"></button>
   <select id="lang" title="Language">
@@ -99,17 +108,20 @@ let saved = "", mtime = 0, dirty = false;
 // ---------- 界面语言 ----------
 const I18N = {
   ja: { app: "MD ビューア", loading: "読み込み中…", edit: "編集", preview: "プレビュー", editTip: "Ctrl+E、またはプレビューをダブルクリック",
+    wrap: "折り返し", wrapTip: "長い行を折り返す（Alt+Z）",
     save: "保存", dirty: "● 未保存", saved: "保存しました", conflict: "● 未保存（ほかのプログラムがファイルを変更しました）",
     saveError: m => "保存できませんでした：" + m },
   en: { app: "MD Viewer", loading: "Loading…", edit: "Edit", preview: "Preview", editTip: "Ctrl+E, or double-click the preview",
+    wrap: "Wrap", wrapTip: "Wrap long lines (Alt+Z)",
     save: "Save", dirty: "● Unsaved", saved: "Saved", conflict: "● Unsaved (file was changed by another program)",
     saveError: m => "Could not save: " + m },
   "zh-CN": { app: "MD 预览", loading: "加载中…", edit: "编辑", preview: "预览", editTip: "Ctrl+E，或在预览中双击",
+    wrap: "自动换行", wrapTip: "长行自动换行（Alt+Z）",
     save: "保存", dirty: "● 未保存", saved: "已保存", conflict: "● 未保存（文件已被其它程序修改）",
     saveError: m => "保存失败：" + m },
 };
-const LABELS = { btnSave: "save" };
-const TITLES = { btnEdit: "editTip" };
+const LABELS = { btnSave: "save", btnWrap: "wrap" };
+const TITLES = { btnEdit: "editTip", btnWrap: "wrapTip" };
 const isEditing = () => document.body.classList.contains("editing");
 let statusKey = "";
 function setStatus(key) {
@@ -139,7 +151,28 @@ $("lang").addEventListener("change", () => {
   if (isEditing()) editor.focus({ preventScroll: true });
 });
 
-marked.setOptions({ gfm: true, breaks: false });
+// ---------- 自动换行 ----------
+const isWrap = () => document.body.classList.contains("wrap");
+function applyWrap(on) {
+  document.body.classList.toggle("wrap", on);
+  $("btnWrap").setAttribute("aria-pressed", on);
+  // 不换行时，原文的一行就显示成一行；否则手动断行的段落会被连成很长的一行
+  marked.setOptions({ gfm: true, breaks: !on });
+}
+applyWrap(document.documentElement.dataset.wrap === "1");
+
+// 切换后，屏幕最上方的那一段（行）留在原来的高度
+function toggleWrap() {
+  const box = isEditing() ? gutter : view;
+  const i = [...box.children].findIndex(el => contentY(el) + el.offsetHeight > scroller.scrollTop);
+  const screenY = i < 0 ? 0 : contentY(box.children[i]) - scroller.scrollTop;
+  applyWrap(!isWrap());
+  fetch(`/_api/wrap?t=${TOKEN}&v=${isWrap() ? 1 : 0}`, { method: "POST" }).catch(() => {});
+  if (!isEditing()) render();
+  if (i >= 0) scroller.scrollTop = contentY(box.children[i]) - screenY;
+  scroller.scrollLeft = 0;
+  if (isEditing()) editor.focus({ preventScroll: true });
+}
 
 // 按顶层块渲染，每块记下它在原文中的起始行，用来在预览和编辑之间对位
 function render() {
@@ -184,7 +217,6 @@ function caretY(pos) {
   return mark.offsetTop;
 }
 
-// 文本框高度随内容增长，由外层统一滚动（先记住滚动位置，避免高度临时变小时跳到顶部）
 // 行号层：只更新变化的行，大文件打字也不卡
 const gutter = $("gutter");
 let gutterLines = [], curLine = -1;
@@ -206,14 +238,6 @@ function markCurLine() {
   curLine = n;
 }
 
-function fitEditor() {
-  updateGutter();
-  const top = scroller.scrollTop;
-  editor.style.height = "auto";
-  editor.style.height = editor.scrollHeight + "px";
-  scroller.scrollTop = top;
-}
-
 function setMode(editing) {
   document.body.classList.toggle("editing", editing);
   $("btnEdit").textContent = editing ? T.preview : T.edit;
@@ -227,10 +251,11 @@ function enterEdit(blk) {
   const screenY = blk ? Math.max(8, contentY(blk) - scroller.scrollTop) : 0;  // 块顶被遮住时让光标露出来
   const pos = blk ? lineStart(editor.value, +blk.dataset.line) : 0;
   setMode(true);
-  fitEditor();
+  updateGutter();
   editor.setSelectionRange(pos, pos);
   editor.focus({ preventScroll: true });
   scroller.scrollTop = contentY(editor) + caretY(pos) - screenY;
+  scroller.scrollLeft = 0;
 }
 
 // 编辑 → 预览：光标所在的块停在屏幕上原来的高度
@@ -242,6 +267,7 @@ function leaveEdit() {
   setMode(false);
   const blk = [...view.querySelectorAll(".blk")].filter(b => +b.dataset.line <= line).pop();
   scroller.scrollTop = blk ? contentY(blk) - screenY : 0;
+  scroller.scrollLeft = 0;
 }
 
 const toggleEdit = () => document.body.classList.contains("editing") ? leaveEdit() : enterEdit();
@@ -259,7 +285,7 @@ async function load(init) {
   editor.value = saved = j.text.replace(/\r\n/g, "\n");
   mtime = j.mtime;
   render();
-  if (document.body.classList.contains("editing")) fitEditor();
+  if (isEditing()) updateGutter();
   setDirty(false);
 }
 
@@ -269,7 +295,7 @@ async function save() {
   else alert(T.saveError(j.error));
 }
 
-editor.addEventListener("input", () => { fitEditor(); setDirty(editor.value !== saved); });
+editor.addEventListener("input", () => { updateGutter(); setDirty(editor.value !== saved); });
 document.addEventListener("selectionchange", () => {
   if (document.activeElement === editor) markCurLine();
 });
@@ -280,12 +306,13 @@ view.addEventListener("dblclick", e => {
   const blk = e.target.closest(".blk");
   if (blk) { getSelection().removeAllRanges(); enterEdit(blk); }
 });
-window.addEventListener("resize", () => { if (document.body.classList.contains("editing")) fitEditor(); });
+$("btnWrap").onclick = toggleWrap;
 $("btnEdit").onclick = toggleEdit;
 $("btnSave").onclick = save;
 document.addEventListener("keydown", e => {
   if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
   if (e.ctrlKey && e.key.toLowerCase() === "e") { e.preventDefault(); toggleEdit(); }
+  if (e.altKey && !e.ctrlKey && e.key.toLowerCase() === "z") { e.preventDefault(); toggleWrap(); }
 });
 
 // 心跳：让后台程序知道窗口还开着；顺便检查文件是否被外部修改

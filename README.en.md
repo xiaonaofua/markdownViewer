@@ -48,6 +48,7 @@ The interface is Japanese by default. Use the menu at the top right to switch to
 |--------|-----|
 | Switch between preview and edit | Ctrl+E, or double-click a paragraph in the preview |
 | Save | Ctrl+S |
+| Toggle wrapping of long lines | Alt+Z, or the "Wrap" button at the top right (off by default; your choice is remembered) |
 
 The preview refreshes automatically when another program changes the file. If you have unsaved changes, it only shows a notice.
 

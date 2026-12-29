@@ -82,11 +82,30 @@ fn write_file(path: &Path, text: &str) -> std::io::Result<f64> {
     Ok(mtime(path))
 }
 
-// ---------- 界面语言 ----------
+// ---------- 设置（界面语言、自动换行） ----------
 
 /// 每次启动端口都不同，浏览器的 localStorage 记不住，所以存成文件
-fn lang_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"mdview\lang.txt"))
+fn setting_file(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("mdview").join(name))
+}
+
+fn read_setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(setting_file(name)?).ok()
+}
+
+fn save_setting(name: &str, value: &str) -> std::io::Result<()> {
+    let f = setting_file(name).ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
+    std::fs::write(f, value)
+}
+
+fn parse_wrap(s: &str) -> Option<&'static str> {
+    ["0", "1"].into_iter().find(|v| *v == s.trim())
+}
+
+/// 长行是否自动换行，默认不换行
+fn wrap() -> &'static str {
+    read_setting("wrap.txt").and_then(|s| parse_wrap(&s)).unwrap_or("0")
 }
 
 fn parse_lang(s: &str) -> Option<&'static str> {
@@ -95,16 +114,7 @@ fn parse_lang(s: &str) -> Option<&'static str> {
 
 /// 用户选择的语言，默认日文
 fn lang() -> &'static str {
-    lang_file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|s| parse_lang(&s))
-        .unwrap_or("ja")
-}
-
-fn save_lang(lang: &str) -> std::io::Result<()> {
-    let f = lang_file().ok_or(std::io::ErrorKind::NotFound)?;
-    std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
-    std::fs::write(f, lang)
+    read_setting("lang.txt").and_then(|s| parse_lang(&s)).unwrap_or("ja")
 }
 
 fn tr(ja: &'static str, en: &'static str, zh: &'static str) -> &'static str {
@@ -224,6 +234,13 @@ fn respond_json(req: Request, code: u16, v: Value) {
     respond(req, code, v.to_string().into_bytes(), "application/json; charset=utf-8");
 }
 
+fn respond_saved(req: Request, result: std::io::Result<()>) {
+    match result {
+        Ok(()) => respond_json(req, 200, json!({"ok": true})),
+        Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
+    }
+}
+
 fn not_found(req: Request) {
     respond(req, 404, b"not found".to_vec(), "text/plain");
 }
@@ -231,7 +248,10 @@ fn not_found(req: Request) {
 /// 首页：把 CSS、marked.js 和文件内容直接塞进 HTML，一次请求就能渲染（省掉 3 次往返）
 /// 只有带 nonce 的脚本能执行，md 里夹带的脚本和 onerror 等事件会被浏览器拦下
 fn index_html(app: &App, nonce: &str) -> Vec<u8> {
-    let html = String::from_utf8_lossy(VIEWER_HTML).replacen("__NONCE__", nonce, 1).replacen("__LANG__", lang(), 1);
+    let html = String::from_utf8_lossy(VIEWER_HTML)
+        .replacen("__NONCE__", nonce, 1)
+        .replacen("__LANG__", lang(), 1)
+        .replacen("__WRAP__", wrap(), 1);
     let css = String::from_utf8_lossy(GITHUB_CSS);
     let js = String::from_utf8_lossy(MARKED_JS);
     let init = match read_file(&app.md_path) {
@@ -284,10 +304,13 @@ fn handle(app: &App, mut req: Request) {
                     Err(e) => respond_json(req, 500, json!({"error": e.to_string()})),
                 }
             }
-            "/_api/lang" => match parse_lang(&query_param(query, "v")).map(save_lang) {
-                Some(Ok(())) => respond_json(req, 200, json!({"ok": true})),
-                Some(Err(e)) => respond_json(req, 500, json!({"error": e.to_string()})),
+            "/_api/lang" => match parse_lang(&query_param(query, "v")){
+                Some(v) => respond_saved(req, save_setting("lang.txt", v)),
                 None => respond_json(req, 400, json!({"error": "unknown language"})),
+            },
+            "/_api/wrap" => match parse_wrap(&query_param(query, "v")) {
+                Some(v) => respond_saved(req, save_setting("wrap.txt", v)),
+                None => respond_json(req, 400, json!({"error": "bad value"})),
             },
             "/_api/bye" => {
                 app.state.lock().unwrap().bye_at = Some(Instant::now());
@@ -515,7 +538,7 @@ fn uninstall() -> &'static str {
         "MD Viewer has been unregistered.",
         "已移除“MD 预览器”的注册。",
     );
-    if let Some(f) = lang_file() {
+    for f in ["lang.txt", "wrap.txt"].into_iter().filter_map(setting_file) {
         let _ = std::fs::remove_file(f);
     }
     msg
@@ -525,7 +548,7 @@ fn uninstall() -> &'static str {
 
 /// 还没选过语言时，同时显示日文和英文
 fn tr_setup(ja: &'static str, en: &'static str, zh: &'static str) -> String {
-    if lang_file().is_some_and(|f| f.is_file()) {
+    if setting_file("lang.txt").is_some_and(|f| f.is_file()) {
         tr(ja, en, zh).to_owned()
     } else {
         format!("{ja}\n\n――――――――――\n\n{en}")
